@@ -52,30 +52,52 @@
         };
     </script>
 
-    <!-- Firebase SDK (App & Analytics) -->
+    <!-- Firebase SDK (App, Analytics, Auth & Firestore) -->
     <script type="module">
         import { initializeApp } from "https://www.gstatic.com/firebasejs/12.13.0/firebase-app.js";
         import { getAnalytics, logEvent } from "https://www.gstatic.com/firebasejs/12.13.0/firebase-analytics.js";
+        import {
+            getAuth,
+            GoogleAuthProvider,
+            signInWithPopup,
+            signOut,
+            onAuthStateChanged
+        } from "https://www.gstatic.com/firebasejs/12.13.0/firebase-auth.js";
+        import {
+            getFirestore,
+            collection,
+            doc,
+            getDocs,
+            setDoc,
+            deleteDoc,
+            query,
+            orderBy,
+            limit,
+            serverTimestamp
+        } from "https://www.gstatic.com/firebasejs/12.13.0/firebase-firestore.js";
 
         const firebaseConfig = {
-            apiKey: "AIzaSyBG5XXOTL9cW6wxk7HodF6tSnAVYXk5Wpw",
-            authDomain: "my-duo-gourmet-map.firebaseapp.com",
-            projectId: "my-duo-gourmet-map",
-            storageBucket: "my-duo-gourmet-map.firebasestorage.app",
-            messagingSenderId: "860009297425",
-            appId: "1:860009297425:web:04141812ae3738c514e3b0",
-            measurementId: "G-RG56KP16NG"
+            apiKey: "AIzaSyBUS9_Bchvo7fSqkMVuUoL14qMEiSRo1Jc",
+            authDomain: "gourmets-club.firebaseapp.com",
+            projectId: "gourmets-club",
+            storageBucket: "gourmets-club.firebasestorage.app",
+            messagingSenderId: "744493758331",
+            appId: "1:744493758331:web:e853cc3389410350c16fde",
+            measurementId: "G-D2YVJ7FRNE"
         };
 
         // Verificar consentimento de cookies antes de inicializar analytics
         const cookiesAccepted = localStorage.getItem('cookies-accepted') === 'true';
         if (!cookiesAccepted) {
-            window['ga-disable-G-RG56KP16NG'] = true;
+            window['ga-disable-G-D2YVJ7FRNE'] = true;
         }
 
         // Inicializar Firebase
         const app = initializeApp(firebaseConfig);
         const analytics = getAnalytics(app);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+        const googleProvider = new GoogleAuthProvider();
 
         // Função global de log de eventos (Umami cookieless + Firebase se aceito)
         window.logFirebaseEvent = function(eventName, params = {}) {
@@ -93,6 +115,295 @@
                 console.warn("Erro ao logar evento no Firebase:", error);
             }
         };
+
+        const VERDICTS = [
+            { key: 'favorito', emoji: '🔥', label: 'Favorito' },
+            { key: 'vale', emoji: '👍', label: 'Vale' },
+            { key: 'ok', emoji: '😐', label: 'Ok' },
+            { key: 'nao_volto', emoji: '👎', label: 'Não volto' }
+        ];
+        const VERDICT_MAP = Object.fromEntries(VERDICTS.map(v => [v.key, v]));
+
+        let currentUser = null;
+        const activeMounts = new WeakMap();
+        const mountedContainers = new Set();
+
+        function normalizeSlug(restaurant) {
+            const raw = String(restaurant?.slug || restaurant?.id || restaurant?.name || 'unknown');
+            const clean = raw.replace(/[/#?]/g, '-').trim();
+            return (clean || 'unknown').slice(0, 120);
+        }
+
+        function escHtml(str) {
+            return String(str ?? '')
+                .replace(/&/g, '&amp;')
+                .replace(/</g, '&lt;')
+                .replace(/>/g, '&gt;')
+                .replace(/"/g, '&quot;')
+                .replace(/'/g, '&#39;');
+        }
+
+        function formatReviewDate(ts) {
+            if (!ts) return 'agora';
+            const d = typeof ts.toDate === 'function' ? ts.toDate() : new Date(ts);
+            if (Number.isNaN(d.getTime())) return '';
+            return d.toLocaleDateString('pt-BR', { day: '2-digit', month: 'short', year: 'numeric' });
+        }
+
+        function friendlyErrorMessage(err) {
+            const code = err?.code || '';
+            if (code === 'permission-denied') {
+                return 'Permissão negada pelo Firestore. Verifique se as regras foram publicadas.';
+            }
+            if (code === 'auth/popup-blocked') {
+                return 'O navegador bloqueou o popup do Google. Libere os popups para entrar.';
+            }
+            if (code === 'auth/popup-closed-by-user') {
+                return 'Login cancelado.';
+            }
+            if (code === 'auth/unauthorized-domain') {
+                return 'Domínio não autorizado no Firebase Auth (Authorized domains).';
+            }
+            return 'Não foi possível carregar ou salvar a avaliação agora.';
+        }
+
+        async function fetchReviews(slug) {
+            const colRef = collection(db, 'restaurants', slug, 'reviews');
+            const q = query(colRef, orderBy('updatedAt', 'desc'), limit(30));
+            const snap = await getDocs(q);
+            return snap.docs.map(d => ({ uid: d.id, ...d.data() }));
+        }
+
+        function renderSummaryHTML(reviews) {
+            if (!reviews.length) {
+                return `<span class="map-rev-empty">Sem avaliações ainda</span>`;
+            }
+            const counts = { favorito: 0, vale: 0, ok: 0, nao_volto: 0 };
+            for (const rev of reviews) {
+                if (counts[rev.verdict] !== undefined) counts[rev.verdict] += 1;
+            }
+            const badges = VERDICTS
+                .filter(v => counts[v.key] > 0)
+                .map(v => `<span class="map-rev-stat">${v.emoji} ${counts[v.key]}</span>`)
+                .join('');
+            return `<span class="map-rev-total">${reviews.length} ${reviews.length === 1 ? 'avaliação' : 'avaliações'}</span>${badges}`;
+        }
+
+        function renderReviewListHTML(reviews) {
+            if (!reviews.length) return '';
+            return reviews.map(rev => {
+                const v = VERDICT_MAP[rev.verdict] || { emoji: '💬', label: 'Avaliação' };
+                const safeName = escHtml(rev.userName || 'Visitante');
+                const safeComment = escHtml(rev.comment || '');
+                const dateStr = escHtml(formatReviewDate(rev.updatedAt || rev.createdAt));
+                const isOwn = currentUser && currentUser.uid === rev.uid;
+                return `
+                    <div class="map-rev-item ${isOwn ? 'is-own' : ''}">
+                        <div class="map-rev-item-head">
+                            <span class="map-rev-author">${v.emoji} <strong>${safeName}</strong>${isOwn ? ' <span class="map-rev-own">Você</span>' : ''}</span>
+                            <span class="map-rev-date">${dateStr}</span>
+                        </div>
+                        ${safeComment ? `<div class="map-rev-comment">${safeComment}</div>` : ''}
+                    </div>
+                `;
+            }).join('');
+        }
+
+        function renderAuthBar() {
+            const bar = document.getElementById('mapAuthBar');
+            if (!bar) return;
+            if (!currentUser) {
+                bar.innerHTML = `
+                    <span class="map-auth-label"><i class="fa-regular fa-comment-dots" aria-hidden="true"></i> Avalie restaurantes do mapa</span>
+                    <button type="button" class="map-auth-btn" id="sidebarGoogleSignInBtn">
+                        <i class="fa-brands fa-google" aria-hidden="true"></i> Entrar
+                    </button>
+                `;
+                bar.querySelector('#sidebarGoogleSignInBtn')?.addEventListener('click', () => {
+                    window.GourmetMapReviews.signIn();
+                });
+            } else {
+                const firstName = escHtml((currentUser.displayName || 'Usuário').split(' ')[0]);
+                bar.innerHTML = `
+                    <span class="map-auth-label"><i class="fa-solid fa-circle-check" style="color: #16a34a;" aria-hidden="true"></i> Olá, <strong>${firstName}</strong></span>
+                    <button type="button" class="map-auth-signout" id="sidebarGoogleSignOutBtn">Sair</button>
+                `;
+                bar.querySelector('#sidebarGoogleSignOutBtn')?.addEventListener('click', () => {
+                    window.GourmetMapReviews.signOut();
+                });
+            }
+        }
+
+        async function renderMount(containerEl) {
+            const state = activeMounts.get(containerEl);
+            if (!state || !containerEl.isConnected) return;
+
+            const { restaurant, slug } = state;
+            containerEl.innerHTML = `
+                <div class="map-rev-header">
+                    <span class="map-rev-title"><i class="fa-solid fa-comments" aria-hidden="true"></i> Comunidade</span>
+                    <div class="map-rev-summary" data-role="summary"><span class="map-rev-empty">Carregando...</span></div>
+                </div>
+                <div data-role="authBox"></div>
+                <div class="map-rev-error" data-role="error" hidden></div>
+                <div class="map-rev-list" data-role="list"></div>
+            `;
+
+            const summaryEl = containerEl.querySelector('[data-role="summary"]');
+            const authBoxEl = containerEl.querySelector('[data-role="authBox"]');
+            const errorEl = containerEl.querySelector('[data-role="error"]');
+            const listEl = containerEl.querySelector('[data-role="list"]');
+
+            let reviews = [];
+            try {
+                reviews = await fetchReviews(slug);
+                if (!containerEl.isConnected) return;
+                summaryEl.innerHTML = renderSummaryHTML(reviews);
+                listEl.innerHTML = renderReviewListHTML(reviews);
+            } catch (err) {
+                if (!containerEl.isConnected) return;
+                summaryEl.innerHTML = '';
+                errorEl.hidden = false;
+                errorEl.textContent = friendlyErrorMessage(err);
+            }
+
+            const existingOwn = currentUser ? reviews.find(r => r.uid === currentUser.uid) : null;
+
+            if (!currentUser) {
+                authBoxEl.innerHTML = `
+                    <button type="button" class="map-rev-google-btn" data-role="signIn">
+                        <i class="fa-brands fa-google" aria-hidden="true"></i> Entrar com Google para avaliar
+                    </button>
+                `;
+                authBoxEl.querySelector('[data-role="signIn"]')?.addEventListener('click', async () => {
+                    errorEl.hidden = true;
+                    try {
+                        await signInWithPopup(auth, googleProvider);
+                    } catch (err) {
+                        errorEl.hidden = false;
+                        errorEl.textContent = friendlyErrorMessage(err);
+                    }
+                });
+                return;
+            }
+
+            let selectedVerdict = existingOwn?.verdict || 'vale';
+            const initialComment = existingOwn?.comment || '';
+
+            authBoxEl.innerHTML = `
+                <form class="map-rev-form" data-role="form">
+                    <div class="map-rev-pills" role="radiogroup" aria-label="Seu veredito">
+                        ${VERDICTS.map(v => `
+                            <button type="button" class="map-rev-pill ${v.key === selectedVerdict ? 'active' : ''}" data-verdict="${v.key}" aria-pressed="${v.key === selectedVerdict}">
+                                ${v.emoji} ${v.label}
+                            </button>
+                        `).join('')}
+                    </div>
+                    <textarea class="map-rev-textarea" data-role="comment" maxlength="300" rows="2" placeholder="Qual prato recomenda? (opcional, até 300 chars)">${escHtml(initialComment)}</textarea>
+                    <div class="map-rev-form-foot">
+                        <span class="map-rev-count" data-role="count">${initialComment.length}/300</span>
+                        <div class="map-rev-btns">
+                            ${existingOwn ? '<button type="button" class="map-rev-del" data-role="del">Remover</button>' : ''}
+                            <button type="submit" class="map-rev-submit" data-role="submit">${existingOwn ? 'Atualizar' : 'Enviar'}</button>
+                        </div>
+                    </div>
+                </form>
+            `;
+
+            const commentInput = authBoxEl.querySelector('[data-role="comment"]');
+            const charCount = authBoxEl.querySelector('[data-role="count"]');
+            const form = authBoxEl.querySelector('[data-role="form"]');
+            const submitBtn = authBoxEl.querySelector('[data-role="submit"]');
+
+            authBoxEl.querySelectorAll('.map-rev-pill').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    selectedVerdict = btn.dataset.verdict;
+                    authBoxEl.querySelectorAll('.map-rev-pill').forEach(b => {
+                        const isSel = b.dataset.verdict === selectedVerdict;
+                        b.classList.toggle('active', isSel);
+                        b.setAttribute('aria-pressed', String(isSel));
+                    });
+                });
+            });
+
+            commentInput?.addEventListener('input', () => {
+                if (charCount) charCount.textContent = `${commentInput.value.length}/300`;
+            });
+
+            authBoxEl.querySelector('[data-role="del"]')?.addEventListener('click', async () => {
+                errorEl.hidden = true;
+                try {
+                    await deleteDoc(doc(db, 'restaurants', slug, 'reviews', currentUser.uid));
+                    await renderMount(containerEl);
+                } catch (err) {
+                    errorEl.hidden = false;
+                    errorEl.textContent = friendlyErrorMessage(err);
+                }
+            });
+
+            form?.addEventListener('submit', async (e) => {
+                e.preventDefault();
+                errorEl.hidden = true;
+                if (submitBtn) submitBtn.disabled = true;
+
+                const cleanComment = (commentInput?.value || '').trim().slice(0, 300);
+                const cleanUserName = (currentUser.displayName || 'Visitante').trim().slice(0, 80) || 'Visitante';
+                const cleanPhoto = (currentUser.photoURL || '').trim().slice(0, 500);
+                const cleanRestName = String(restaurant.name || slug).trim().slice(0, 120) || slug;
+
+                const payload = {
+                    verdict: selectedVerdict,
+                    comment: cleanComment,
+                    userName: cleanUserName,
+                    userPhoto: cleanPhoto,
+                    restaurantName: cleanRestName,
+                    createdAt: existingOwn?.createdAt ? existingOwn.createdAt : serverTimestamp(),
+                    updatedAt: serverTimestamp()
+                };
+
+                try {
+                    await setDoc(doc(db, 'restaurants', slug, 'reviews', currentUser.uid), payload);
+                    await renderMount(containerEl);
+                } catch (err) {
+                    errorEl.hidden = false;
+                    errorEl.textContent = friendlyErrorMessage(err);
+                    if (submitBtn) submitBtn.disabled = false;
+                }
+            });
+        }
+
+        onAuthStateChanged(auth, (user) => {
+            currentUser = user;
+            renderAuthBar();
+            for (const el of mountedContainers) {
+                if (el.isConnected) {
+                    renderMount(el);
+                } else {
+                    mountedContainers.delete(el);
+                }
+            }
+        });
+
+        window.GourmetMapReviews = {
+            mount(containerEl, restaurant) {
+                if (!containerEl || !restaurant) return;
+                const slug = normalizeSlug(restaurant);
+                activeMounts.set(containerEl, { restaurant, slug });
+                mountedContainers.add(containerEl);
+                renderMount(containerEl);
+            },
+            async signIn() {
+                try {
+                    await signInWithPopup(auth, googleProvider);
+                } catch (err) {
+                    console.warn('Erro no login Google:', err);
+                }
+            },
+            async signOut() {
+                await signOut(auth);
+            }
+        };
+        renderAuthBar();
     </script>
 
     <style>
@@ -1199,6 +1510,292 @@
             font-weight: 600;
         }
 
+        /* Auth bar na sidebar e avaliações no popup */
+        .map-auth-bar {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 7px 10px;
+            margin-top: 8px;
+            border-radius: 10px;
+            background: var(--bg-color);
+            border: 1px solid var(--border-color);
+            font-size: 12px;
+            color: var(--text-muted);
+        }
+
+        .map-auth-label {
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            min-width: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            white-space: nowrap;
+        }
+
+        .map-auth-btn {
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            padding: 4px 10px;
+            border-radius: 8px;
+            border: 1px solid var(--rating-google-border);
+            background: #ffffff;
+            color: var(--rating-google-text);
+            font-family: inherit;
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+            flex-shrink: 0;
+        }
+
+        .map-auth-btn:hover {
+            background: var(--rating-google-bg);
+        }
+
+        .map-auth-signout {
+            border: none;
+            background: transparent;
+            color: var(--text-muted);
+            font-family: inherit;
+            font-size: 11px;
+            font-weight: 600;
+            text-decoration: underline;
+            cursor: pointer;
+            flex-shrink: 0;
+        }
+
+        .popup-reviews-slot {
+            margin: 10px 0 6px;
+            padding-top: 10px;
+            border-top: 1px solid var(--border-color);
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+        }
+
+        .map-rev-header {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            flex-wrap: wrap;
+            gap: 6px;
+        }
+
+        .map-rev-title {
+            font-size: 12px;
+            font-weight: 700;
+            color: var(--text-main);
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+        }
+
+        .map-rev-title i {
+            color: var(--accent);
+        }
+
+        .map-rev-summary {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 4px;
+            align-items: center;
+        }
+
+        .map-rev-empty {
+            font-size: 11px;
+            color: var(--text-subtle);
+        }
+
+        .map-rev-total {
+            font-size: 11px;
+            font-weight: 700;
+            padding: 2px 7px;
+            border-radius: 999px;
+            background: var(--circuit-duo-subtle);
+            color: var(--circuit-duo-text);
+        }
+
+        .map-rev-stat {
+            font-size: 11px;
+            font-weight: 600;
+            padding: 2px 6px;
+            border-radius: 999px;
+            background: var(--bg-color);
+            border: 1px solid var(--border-color);
+            color: var(--text-main);
+        }
+
+        .map-rev-google-btn {
+            width: 100%;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            gap: 6px;
+            padding: 7px 10px;
+            border-radius: 8px;
+            border: 1px solid var(--rating-google-border);
+            background: var(--rating-google-bg);
+            color: var(--rating-google-text);
+            font-family: inherit;
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+        }
+
+        .map-rev-form {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            padding: 8px;
+            border-radius: 8px;
+            background: var(--bg-color);
+            border: 1px solid var(--border-color);
+        }
+
+        .map-rev-pills {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 4px;
+        }
+
+        .map-rev-pill {
+            border: 1px solid var(--border-strong);
+            background: #ffffff;
+            color: var(--text-main);
+            font-family: inherit;
+            font-size: 11px;
+            font-weight: 600;
+            padding: 4px 8px;
+            border-radius: 999px;
+            cursor: pointer;
+        }
+
+        .map-rev-pill.active {
+            background: var(--circuit-duo-subtle);
+            color: var(--circuit-duo-text);
+            border-color: var(--accent);
+        }
+
+        .map-rev-textarea {
+            width: 100%;
+            resize: vertical;
+            border: 1px solid var(--border-strong);
+            border-radius: 6px;
+            padding: 6px 8px;
+            font-family: inherit;
+            font-size: 12px;
+            color: var(--text-main);
+            background: #ffffff;
+        }
+
+        .map-rev-form-foot {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 6px;
+        }
+
+        .map-rev-count {
+            font-size: 10px;
+            color: var(--text-subtle);
+        }
+
+        .map-rev-btns {
+            display: flex;
+            gap: 5px;
+        }
+
+        .map-rev-submit {
+            border: none;
+            background: var(--accent);
+            color: #ffffff;
+            font-family: inherit;
+            font-size: 11px;
+            font-weight: 600;
+            padding: 5px 10px;
+            border-radius: 6px;
+            cursor: pointer;
+        }
+
+        .map-rev-submit:hover {
+            background: var(--accent-hover);
+        }
+
+        .map-rev-del {
+            border: 1px solid var(--circuit-rw-border);
+            background: var(--circuit-rw-subtle);
+            color: var(--circuit-rw);
+            font-family: inherit;
+            font-size: 11px;
+            font-weight: 600;
+            padding: 5px 8px;
+            border-radius: 6px;
+            cursor: pointer;
+        }
+
+        .map-rev-error {
+            font-size: 11px;
+            padding: 6px 8px;
+            border-radius: 6px;
+            background: var(--circuit-rw-subtle);
+            border: 1px solid var(--circuit-rw-border);
+            color: var(--circuit-rw);
+        }
+
+        .map-rev-list {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            max-height: 150px;
+            overflow-y: auto;
+        }
+
+        .map-rev-item {
+            padding: 6px 8px;
+            border-radius: 8px;
+            background: var(--bg-color);
+            border: 1px solid var(--border-color);
+            font-size: 12px;
+        }
+
+        .map-rev-item.is-own {
+            border-color: var(--circuit-duo-border);
+            background: #fffbeb;
+        }
+
+        .map-rev-item-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 6px;
+            font-size: 11px;
+        }
+
+        .map-rev-own {
+            font-size: 10px;
+            font-weight: 700;
+            padding: 1px 5px;
+            border-radius: 999px;
+            background: var(--circuit-duo-subtle);
+            color: var(--circuit-duo-text);
+        }
+
+        .map-rev-date {
+            font-size: 10px;
+            color: var(--text-subtle);
+        }
+
+        .map-rev-comment {
+            margin-top: 3px;
+            color: var(--text-main);
+            line-height: 1.35;
+            white-space: pre-wrap;
+            word-break: break-word;
+        }
+
         /* Sidebar Toggle Button */
         .toggle-btn {
             position: absolute;
@@ -1524,6 +2121,7 @@
                 </div>
                 <p class="subtitle-desc">Guia gastronômico com festivais, curadoria e benefícios</p>
                 <div class="sidebar-obs"><i class="fa-solid fa-circle-info"></i> Curadoria em BH e região (com suporte estendido a SP)</div>
+                <div class="map-auth-bar" id="mapAuthBar"></div>
 
                 <!-- Banner Gourmet Game -->
                 <a href="https://rogerioc.github.io/gourmet-game/" target="_blank" rel="noopener noreferrer" class="game-cta-banner" id="gameCtaBanner" aria-label="Abrir jogo interativo Gourmet Game para escolher onde comer">
@@ -2363,6 +2961,8 @@
                     ${rwSectionHtml}
                     ${scheduleSectionHtml}
 
+                    <div class="popup-reviews-slot"></div>
+
                     <div class="popup-actions">
                         ${actionButtonsHtml}
                     </div>
@@ -2558,6 +3158,11 @@
                     const popupEl = e.popup ? e.popup.getElement() : null;
                     if (popupEl) {
                         L.DomEvent.disableScrollPropagation(popupEl);
+                        const reviewsSlot = popupEl.querySelector('.popup-reviews-slot');
+                        if (reviewsSlot) {
+                            L.DomEvent.disableClickPropagation(reviewsSlot);
+                            window.GourmetMapReviews?.mount(reviewsSlot, r);
+                        }
                     }
                     if (typeof window.logFirebaseEvent === 'function') {
                         window.logFirebaseEvent('view_item', {
