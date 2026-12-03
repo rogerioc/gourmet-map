@@ -129,7 +129,7 @@
         const mountedContainers = new Set();
 
         function normalizeSlug(restaurant) {
-            const raw = String(restaurant?.slug || restaurant?.id || restaurant?.name || 'unknown');
+            const raw = String(restaurant?.id || restaurant?.slug || restaurant?.name || 'unknown');
             const clean = raw.replace(/[/#?]/g, '-').trim();
             return (clean || 'unknown').slice(0, 120);
         }
