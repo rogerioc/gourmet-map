@@ -63,4 +63,4 @@ Um mapa interativo completo, rápido, elegante e responsivo com curadoria gastro
 
 - Desenvolvido por [Rogerio C.S](https://rogerioc.github.io/about/).
 - Desenvolvido em pair programming com IA usando **Antigravity (Google DeepMind)**.
-- Dados e marcas: [Duo Gourmet](https://www.duogourmet.com.br) & [Restaurant Week Brasil](https://restaurantweek.com.br).
+- Curadoria independente • [Duo Gourmet](https://www.duogourmet.com.br), indicados e comunidade.
